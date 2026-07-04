@@ -1,0 +1,172 @@
+# Install all required dependencies
+!pip install flask flask-cors torch diffusers transformers pillow pyngrok bitsandbytes accelerate
+
+from flask import Flask, request, jsonify
+from flask_cors import CORS
+import torch
+from diffusers import StableDiffusionPipeline
+from PIL import Image
+import base64
+import io
+from pyngrok import ngrok
+import time
+from transformers import LlavaProcessor, LlavaForConditionalGeneration, BitsAndBytesConfig
+import logging
+
+# Set up logging
+logging.basicConfig(level=logging.INFO, format='%(asctime)s - %(levelname)s - %(message)s')
+logger = logging.getLogger(__name__)
+
+# Access ngrok auth token (replace with actual token if not using Kaggle Secrets)
+try:
+    from kaggle_secrets import UserSecretsClient
+    user_secrets = UserSecretsClient()
+    NGROK_AUTH_TOKEN = user_secrets.get_secret("NGROK_AUTH_TOKEN")
+except ImportError:
+    NGROK_AUTH_TOKEN = "your-ngrok-auth-token"  # Replace with your actual token
+
+# Check if the token is still the placeholder
+if NGROK_AUTH_TOKEN == "your-ngrok-auth-token":
+    logger.warning("Ngrok auth token is still the placeholder. Please replace it with your actual token.")
+    print("WARNING: Ngrok auth token is not set. Replace 'your-ngrok-auth-token' with your actual token.")
+
+# Set ngrok auth token
+ngrok.set_auth_token(NGROK_AUTH_TOKEN)
+
+# Start ngrok tunnel
+logger.info("Starting ngrok tunnel...")
+try:
+    public_url = ngrok.connect(5000, bind_tls=True)
+    logger.info(f"Ngrok Tunnel URL: {public_url}")
+    print(f"Ngrok Tunnel URL (in case logs are not visible): {public_url}")  # Fallback for Kaggle
+except Exception as e:
+    logger.error(f"Error starting ngrok tunnel: {e}")
+    print(f"ERROR: Failed to start ngrok tunnel: {e}")
+    raise
+
+time.sleep(5)
+
+# Initialize Flask app
+app = Flask(__name__)
+CORS(app, resources={r"/*": {"origins": "http://localhost:3000"}})
+
+# Check device
+device = "cuda" if torch.cuda.is_available() else "cpu"
+logger.info(f"Using device: {device}")
+
+# Load Stable Diffusion model
+logger.info("Loading Stable Diffusion model...")
+model_id = "CompVis/stable-diffusion-v1-4"
+try:
+    pipeline = StableDiffusionPipeline.from_pretrained(
+        model_id,
+        torch_dtype=torch.float16,
+        use_safetensors=True
+    ).to(device)
+    logger.info("Stable Diffusion model loaded successfully!")
+except Exception as e:
+    logger.error(f"Error loading Stable Diffusion model: {e}")
+    raise
+
+# Load LLaVa model with 4-bit quantization
+llava_model_id = "llava-hf/llava-1.5-7b-hf"
+logger.info("Loading LLaVa model...")
+try:
+    quantization_config = BitsAndBytesConfig(
+        load_in_4bit=True,
+        bnb_4bit_compute_dtype=torch.float16
+    )
+    processor = LlavaProcessor.from_pretrained(llava_model_id)
+    logger.info("Processor loaded with default settings.")
+    
+    llava_model = LlavaForConditionalGeneration.from_pretrained(
+        llava_model_id,
+        quantization_config=quantization_config,
+        torch_dtype=torch.float16
+    ).to(device)
+    logger.info("LLaVa model loaded successfully!")
+except Exception as e:
+    logger.error(f"Error loading LLaVa model: {e}")
+    raise
+
+# Image analysis function using LLaVa
+def analyze_image(image):
+    """
+    Analyzes an image using the LLaVa model.
+    
+    Args:
+        image (PIL.Image): The image to analyze.
+    
+    Returns:
+        str: The analysis result or a detailed error message.
+    """
+    try:
+        # Include <image> token in the prompt
+        prompt = "<image>\nDescribe this image."
+        logger.info("Processing image with prompt: %s", prompt)
+        
+        inputs = processor(text=prompt, images=image, return_tensors="pt").to(device)
+        logger.debug("Input tensors prepared: %s", inputs.keys())
+        
+        with torch.no_grad():  # Disable gradient computation for inference
+            outputs = llava_model.generate(**inputs, max_new_tokens=200)
+        analysis = processor.decode(outputs[0], skip_special_tokens=True)
+        logger.info("Image analysis completed successfully.")
+        return analysis
+    except Exception as e:
+        logger.error(f"Error in analyze_image: {e}")
+        return f"Analysis failed due to: {str(e)}"
+
+# Image generation endpoint
+@app.route("/generate", methods=["POST"])
+def generate():
+    """Generates an image from a prompt and analyzes it."""
+    data = request.json
+    prompt = data.get("prompt", "")
+    if not prompt:
+        logger.warning("No prompt provided in /generate request.")
+        return jsonify({"error": "No prompt provided"}), 400
+
+    try:
+        logger.info("Generating image for prompt: %s", prompt)
+        image = pipeline(prompt).images[0]
+        analysis = analyze_image(image)
+        
+        buffered = io.BytesIO()
+        image.save(buffered, format="PNG")
+        img_str = base64.b64encode(buffered.getvalue()).decode()
+        
+        logger.info("Image generated and analyzed successfully.")
+        return jsonify({"image_base64": img_str, "analysis": analysis})
+    except Exception as e:
+        logger.error(f"Error in /generate: {e}")
+        return jsonify({"error": str(e)}), 500
+
+# Image analysis endpoint for uploads
+@app.route("/analyze", methods=["POST"])
+def analyze():
+    """Analyzes an uploaded image."""
+    if "image" not in request.files:
+        logger.warning("No image file provided in /analyze request.")
+        return jsonify({"error": "No image file provided"}), 400
+    
+    image_file = request.files["image"]
+    if image_file.filename == "":
+        logger.warning("No selected file in /analyze request.")
+        return jsonify({"error": "No selected file"}), 400
+
+    try:
+        image_bytes = image_file.read()
+        image = Image.open(io.BytesIO(image_bytes)).convert("RGB")
+        analysis = analyze_image(image)
+        logger.info("Uploaded image analyzed successfully.")
+        return jsonify({"analysis": analysis})
+    except Exception as e:
+        logger.error(f"Error in /analyze: {e}")
+        return jsonify({"error": str(e)}), 500
+
+# Run the app
+if __name__ == "__main__":
+    logger.info("Starting Flask app...")
+    app.run(host="0.0.0.0", port=5000, debug=False)
+    logger.info("Flask app is running. Use the ngrok URL to access the API.")
